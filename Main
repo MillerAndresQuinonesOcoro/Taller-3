@@ -1,0 +1,279 @@
+#lang racket
+;; interpretador.rkt
+;; Autores: Miller Andres Quiñones Ocoró - 2326534-3743
+;; Repositorio: https://github.com/MillerAndresQuinonesOcoro/Taller-3/issues/new
+;; ---------------------------------------------
+;; Notas generales:
+;; - Este intérprete recibe un string con el programa en la sintaxis propuesta
+;; y devuelve el valor resultante.
+;; - Las expresiones infijas se escriben con paréntesis y el operador en medio,
+;; por ejemplo: (2 + 3) o (@A concat "hola").
+;; - Las pruebas exigidas por el taller están al final del archivo en forma de
+;; ejemplos de uso.
+;; ---------------------------------------------
+(require racket/string)
+(require racket/list)
+
+;; ------------------ Tipos / Estructuras ------------------
+(struct procVal (ids body env) #:transparent)
+
+;; Ambiente: representado como lista de pares (id . value).
+(define empty-env '())
+
+(define (extend-env id val env)
+(cons (cons id val) env))
+
+(define (extend-env-multiple ids vals env)
+(foldl (lambda (pair acc) (cons pair acc)) env (map cons ids vals)))
+
+;; buscar-variable: símbolo -> ambiente -> valor o error string
+(define (buscar-variable id env)
+(let loop ([e env])
+(cond [(null? e) (error "Error, la variable no existe" id)]
+[(equal? (caar e) id) (cdar e)]
+[else (loop (cdr e))])))
+
+;; ------------------ Tokenizador ------------------
+(define (is-space? ch) (or (char-whitespace? ch) (char=? ch #;)))
+
+(define operators '("+" "~" "*" "/" "concat" "longitud" "add1" "sub1"))
+
+(define keywords '("Si" "entonces" "sino" "finSI" "declarar" "procedimiento" "haga" "finProc" "evaluar" "finEval"))
+
+(define (tokenize src)
+(define src (string-trim src))
+(define len (string-length src))
+(define i 0)
+(define tokens '())
+(define (peek) (if (< i len) (string-ref src i) #f))
+(define (advance) (let ([c (peek)]) (set! i (+ i 1)) c))
+(define (collect-while pred)
+(let loop ([acc ""]) (let ([c (peek)]) (if (and c (pred c)) (begin (set! i (+ i 1)) (loop (string-append acc (string c)))) acc))))
+(let loop ()
+(when (< i len)
+(let ([c (peek)])
+(cond
+[(char-whitespace? c) (set! i (+ i 1)) (loop)]
+[(char=? c #") ; string literal
+(set! i (+ i 1))
+(let ([s (collect-while (lambda (ch) (not (char=? ch #"))))])
+(when (char=? (peek) #") (set! i (+ i 1)))
+(set! tokens (cons (list 'string s) tokens))
+(loop))]
+[(char=? c #@) ; identifier starting with @
+(set! i (+ i 1))
+(let ([id (collect-while (lambda (ch) (or (char-alphanumeric? ch) (char=? ch #_)) ))])
+(set! tokens (cons (list 'id (string-append "@" id)) tokens)) (loop))]
+[(char=? c #() (set! i (+ i 1)) (set! tokens (cons (list 'lparen "(") tokens)) (loop)]
+[(char=? c #)) (set! i (+ i 1)) (set! tokens (cons (list 'rparen ")") tokens)) (loop)]
+[(char=? c #{) (set! i (+ i 1)) (set! tokens (cons (list 'lbrace "{") tokens)) (loop)]
+[(char=? c #}) (set! i (+ i 1)) (set! tokens (cons (list 'rbrace "}") tokens)) (loop)]
+[(char=? c #,) (set! i (+ i 1)) (set! tokens (cons (list 'comma ",") tokens)) (loop)]
+[(char=? c #=) (set! i (+ i 1)) (set! tokens (cons (list 'eq "=") tokens)) (loop)]
+[(char=? c #;) (set! i (+ i 1)) (set! tokens (cons (list 'semi ";") tokens)) (loop)]
+[(char=? c #/) ; could be division operator or part of number? we handle numbers below
+(set! i (+ i 1)) (set! tokens (cons (list 'op "/") tokens)) (loop)]
+[(or (char-numeric? c) (char=? c #-)) ; number (allow leading -)
+(let ([num (collect-while (lambda (ch) (or (char-numeric? ch) (char=? ch #. ) (char=? ch #-))))])
+(set! tokens (cons (list 'number num) tokens)) (loop))]
+[else ; word: operator or keyword or identifier (like concat, longitud, Si, declarar, procedimiento, etc.)
+(let ([w (collect-while (lambda (ch) (not (char-whitespace? ch) ) (not (char=? ch #() ) (not (char=? ch #))) (not (char=? ch #{)) (not (char=? ch #})) (not (char=? ch #,)) (not (char=? ch #;))))])
+(define wstr (string-trim w))
+(cond [(member wstr keywords) (set! tokens (cons (list 'kw wstr) tokens))]
+[(member wstr operators) (set! tokens (cons (list 'op wstr) tokens))]
+[else (set! tokens (cons (list 'ident wstr) tokens))])
+(loop))])))
+(reverse tokens)))
+
+;; ------------------ Parser ------------------
+;; We'll parse according to grammar using recursive descent on tokens list.
+
+(define (parse-program tokens)
+(define-values (exp rest) (parse-exp tokens))
+(values exp rest))
+
+(define (match? token-kind token val)
+(and token (eq? (car token) token-kind) (or (not val) (equal? (cadr token) val))))
+
+(define (parse-exp tokens)
+(let ([t (car tokens)])
+(cond
+[(and t (eq? (car t) 'number)) (values (list 'num (string->number (cadr t))) (cdr tokens))]
+[(and t (eq? (car t) 'string)) (values (list 'txt (cadr t)) (cdr tokens))]
+[(and t (eq? (car t) 'id)) (values (list 'var (cadr t)) (cdr tokens))]
+[(and t (eq? (car t) 'lparen)) ; ( )
+(let-values ([(left rest1) (parse-exp (cdr tokens))])
+(let ([op (car rest1)])
+(unless op (error "Operador esperado"))
+(cond
+[(eq? (car op) 'op) ; binary or unary if special
+(let ([opstr (cadr op)])
+(let-values ([(right rest2) (parse-exp (cdr rest1))])
+(unless (and rest2 (match? (car rest2) 'rparen ")")) (error "Se esperaba )"))
+(values (list 'primapp-bin-exp left (string->symbol opstr) right) (cdr rest2)))))
+[else (error "Operador inesperado en parentesis" op)]))) ]
+[(and t (eq? (car t) 'op) (member (cadr t) '("longitud" "add1" "sub1"))) ; unary like longitud ( ) but tokenization may give op before lparen
+(let ([opstr (cadr t)])
+(let-values ([(rest1) (values (cdr tokens))])
+(when (and (car rest1) (eq? (car (car rest1)) 'lparen))
+(let-values ([(inner rest2) (parse-exp (cdr rest1))])
+(unless (and rest2 (match? (car rest2) 'rparen ")")) (error "Se esperaba ) para primitiva unaria"))
+(values (list 'primapp-un-exp (string->symbol opstr) inner) (cdr rest2))))))]
+[(and t (eq? (car t) 'kw) (equal? (cadr t) "Si")) ; conditional
+(let-values ([(test rest1) (parse-exp (cdr tokens))])
+(unless (and (car rest1) (eq? (car (car rest1)) 'kw) (equal? (cadr (car rest1)) "entonces")) (error "Se esperaba 'entonces'"))
+(let-values ([(true-exp rest2) (parse-exp (cdr rest1))])
+(unless (and (car rest2) (eq? (car (car rest2)) 'kw) (equal? (cadr (car rest2)) "sino")) (error "Se esperaba 'sino'"))
+(let-values ([(false-exp rest3) (parse-exp (cdr rest2))])
+(unless (and (car rest3) (eq? (car (car rest3)) 'kw) (equal? (cadr (car rest3)) "finSI")) (error "Se esperaba 'finSI'"))
+(values (list 'condicional-exp test true-exp false-exp) (cdr rest3))))))]
+[(and t (eq? (car t) 'kw) (equal? (cadr t) "declarar")) ; declarar ( @x=exp; ... ) { body }
+(let ([rest (cdr tokens)])
+(unless (and (car rest) (eq? (car (car rest)) 'lparen)) (error "Se esperaba ( despues de declarar"))
+(let loop-decls ([tok (cdr rest)] [ids '()] [vals '()])
+(cond
+[(null? tok) (error "Declaraciones incompletas")]
+[(match? (car tok) 'rparen ")") ; finished declarations
+(let ([after-paren (cdr tok)])
+(unless (and (car after-paren) (match? (car after-paren) 'lbrace "{")) (error "Se esperaba { con cuerpo"))
+(let-values ([(body rest2) (parse-exp (cdr after-paren))])
+(unless (and rest2 (match? (car rest2) 'rbrace "}")) (error "Se esperaba }"))
+(values (list 'variableLocal-exp ids vals body) (cdr rest2))))]
+[else ; parse @id = expr ;
+(unless (match? (car tok) 'id #f) (error "Se esperaba identificador en declarar"))
+(let ([id (cadr (car tok))])
+(let ([after-id (cdr tok)])
+(unless (and (car after-id) (match? (car after-id) 'eq "=")) (error "Se esperaba ="))
+(let-values ([(val rest2) (parse-exp (cdr after-id))])
+(if (and (car rest2) (match? (car rest2) 'semi ";"))
+(loop-decls (cdr rest2) (append ids (list id)) (append vals (list val)))
+(error "Se esperaba ; despues de la expresion de declaracion"))))))])))]
+[(and t (eq? (car t) 'kw) (equal? (cadr t) "procedimiento")) ; procedimiento (@x,@y) haga finProc
+(let ([rest (cdr tokens)])
+(unless (and (car rest) (match? (car rest) 'lparen "(")) (error "Se esperaba ( despues de procedimiento"))
+(let loop-params ([tok (cdr rest)] [ids '()])
+(cond
+[(null? tok) (error "Parametros incompletos en procedimiento")]
+[(match? (car tok) 'rparen ")") ; finish
+(let ([after (cdr tok)])
+(unless (and (car after) (match? (car after) 'kw "haga")) (error "Se esperaba haga"))
+(let-values ([(body rest2) (parse-exp (cdr after))])
+(unless (and rest2 (match? (car rest2) 'kw "finProc")) (error "Se esperaba finProc"))
+(values (list 'procedimiento-ex ids body) (cdr rest2))))]
+[else (unless (match? (car tok) 'id #f) (error "Parametro debe ser identificador con @"))
+(let ([id (cadr (car tok))])
+(let ([next (cdr tok)])
+(cond [(and (car next) (match? (car next) 'comma ",")) (loop-params (cdr next) (append ids (list id)))]
+[(match? (car next) 'rparen ")") (loop-params next (append ids (list id)))]
+[else (error "Separador de parametros esperado (coma o ))")])))])))]
+[(and t (eq? (car t) 'kw) (equal? (cadr t) "evaluar")) ; evaluar exp (args,...) finEval
+(let-values ([(exp1 rest1) (parse-exp (cdr tokens))])
+;; args between parentheses
+(unless (and (car rest1) (match? (car rest1) 'lparen "(")) (error "Se esperaba ( despues de evaluar"))
+(let loop-args ([tok (cdr rest1)] [args '()])
+(cond
+[(null? tok) (error "Argumentos incompletos en evaluar")]
+[(match? (car tok) 'rparen ")")
+(let ([after (cdr tok)])
+(unless (and (car after) (match? (car after) 'kw "finEval")) (error "Se esperaba finEval"))
+(values (list 'app-exp exp1 args) (cdr after)))]
+[else (let-values ([(a rest2) (parse-exp tok)])
+(if (and rest2 (match? (car rest2) 'comma ","))
+(loop-args (cdr rest2) (append args (list a)))
+(loop-args rest2 (append args (list a)))))])))]
+[else (error "Expresion no reconocida o sintaxis invalida" t)])))
+
+;; ------------------ Evaluador ------------------
+(define (valor-verdad? v)
+(cond [(number? v) (not (zero? v))]
+[(boolean? v) v]
+[else (not (equal? v 0))]))
+
+(define (eval-exp exp env)
+(match exp
+[(list 'num n) n]
+[(list 'txt s) s]
+[(list 'var id) (buscar-variable id env)]
+[(list 'primapp-bin-exp e1 op e2)
+(let ([v1 (eval-exp e1 env)] [v2 (eval-exp e2 env)])
+(cond
+[(eq? op '+) (+ v1 v2)]
+[(eq? op '"+") (+ v1 v2)]
+[(eq? op '~) (- v1 v2)]
+[(eq? op ') ( v1 v2)]
+[(eq? op '/) (/ v1 v2)]
+[(eq? op 'concat) (string-append (format "~a" v1) (format "~a" v2))]
+[else (error "Operador binario no implementado" op)]))]
+[(list 'primapp-un-exp op e)
+(let ([v (eval-exp e env)])
+(cond
+[(eq? op 'longitud) (string-length (format "~a" v))]
+[(eq? op 'add1) (if (number? v) (+ v 1) (error "add1 espera numero"))]
+[(eq? op 'sub1) (if (number? v) (- v 1) (error "sub1 espera numero"))]
+[else (error "Primitiva unaria no implementada" op)]))]
+[(list 'condicional-exp test te tr)
+(let ([vt (eval-exp test env)])
+(if (valor-verdad? vt) (eval-exp te env) (eval-exp tr env)))]
+[(list 'variableLocal-exp ids exps body)
+;; evaluar cada expresión de las declaraciones con el entorno actual (orden)
+(let ([vals (map (lambda (e) (eval-exp e env)) exps)])
+(eval-exp body (extend-env-multiple ids vals env)))]
+[(list 'procedimiento-ex ids body)
+(procVal ids body env)]
+[(list 'app-exp fexp args)
+(let ([fv (eval-exp fexp env)])
+(unless (procVal? fv) (error "No es una cerradura" fv))
+(let ([ids (procVal-ids fv)] [body (procVal-body fv)] [fenv (procVal-env fv)])
+(unless (= (length ids) (length args)) (error "Aridad incorrecta"))
+(let ([argvals (map (lambda (a) (eval-exp a env)) args)])
+(eval-exp body (extend-env-multiple ids argvals fenv)))))]
+[else (error "Eval: forma no reconocida" exp)]))
+
+;; ------------------ Funciones auxiliares para pruebas ------------------
+(define (run-src src)
+(define tokens (tokenize src))
+(define-values (ast rest) (parse-program tokens))
+(when (not (null? rest)) (error "Tokens remanentes despues del parse: " rest))
+(eval-exp ast initial-env))
+
+;; ------------------ Ambiente inicial pedido ------------------
+(define initial-env
+(extend-env-multiple (list "@A" "@b" "@c" "@d" "@e")
+(list 1 2 3 "hola" "FLP")
+empty-env))
+
+;; ------------------ Pruebas requeridas (ejemplos) ------------------
+;; Nota: la sintaxis para pruebas usa la notación que acepta el parser:
+;; - Paréntesis con operador en medio: (2 + 3)
+;; - Strings entre comillas: "texto"
+;; - Identificadores con @ como @A
+;; - Si ... entonces ... sino ... finSI
+;; - declarar (...) { ... }
+;; - procedimiento (@x,@y) haga ... finProc
+;; - evaluar @f (arg1, arg2) finEval
+
+;; Ejemplos:
+(define pruebas
+(list
+'("@A" . 1)
+'("@b" . 2)
+'("@e" . "FLP")
+'("(2 + 3)" . 5)
+'("Si (2 + 3) entonces 2 sino 3 finSI" . 2)
+'("Si (longitud(@d) ~ 4) entonces 2 sino 3 finSI" . 3)
+'("declarar (@x=2;@y=3;@A=7){ (@A + (@x ~ @y)) }" . 6)
+'("declarar (@x=2;@y=3;@A=7){ (@A + @b) }" . 9)
+))
+
+(define (run-pruebas)
+(for ([p pruebas])
+(printf "SRC: ~a => EXPECTED: ~a\n" (car p) (cdr p))
+(with-handlers ([exn:fail? (lambda (e) (printf "Error: ~a\n" e))])
+(printf "RESULT: ~a\n\n" (run-src (car p))))))
+
+;; Ejecutar pruebas al cargar el archivo
+(module+ main
+(run-pruebas)
+(printf "Interpretador cargado. Use (run-src "string-program") para evaluar programas.\n"))
+
+;; Fin interpretador.rkt
